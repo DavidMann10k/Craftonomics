@@ -13,6 +13,8 @@ ns.PriceScan = PriceScan
 
 local format = string.format
 local Search = ns.AuctionSearch
+local forever = WOW_PROJECT_ID == (WOW_PROJECT_CAMELOT or 18)
+local BLACKWATER_AREAS = { 35, 976, 2255 } -- Booty Bay, Gadgetzan, Everlook
 
 local OWNER = "scan" -- the scan's name in the line of auction house questions
 -- A scan that found fewer than this share of the items the last full scan did
@@ -34,7 +36,7 @@ local AUTO_DELAY, AUTO_EVERY = 2, 3600
 -- a burst of them, in seconds: My auctions looks up many in a row.
 local CHECKED_WAIT = 0.5
 
--- CraftonomicsDB.scanPrices[realm] = {
+-- Each realm's book in scanPrices (scanPricesByHouse on Forever) contains:
 --   time = when the last full scan ended, count = how many items it found,
 --   prices = "key,price,listed,day;..." with the lowest price in copper, how many
 --     were up in the last full scan (0 when it didn't see the item), and the day
@@ -46,6 +48,7 @@ local CHECKED_WAIT = 0.5
 -- "p" and the species for a caged battle pet.
 -- CraftonomicsDB.vendorSeen[itemID] = what a vendor sells one for, in copper.
 local realm, save
+local blackwater = false
 local prices, counts, days -- key -> lowest price, how many are up, day last seen
 local history              -- key -> { [day] = lowestPrice }
 local historyVersion = 0
@@ -58,7 +61,8 @@ local lastMessage
 -- Items looked up one by one since you logged in (see learned): key -> when,
 -- as time() counts. Their prices are newer than the last full scan's. Not saved:
 -- after that they're as old as that scan.
-local checkedAt = {}
+local checksByHouse = { [false] = {}, [true] = {} }
+local checkedAt = checksByHouse[false]
 -- Whether prices changed since they were last packed for saving, and whether
 -- showing them is on its way.
 local unsaved, redrawDue = false, false
@@ -67,6 +71,15 @@ local listeners = {}
 
 local function today()
 	return math.floor(time() / 86400)
+end
+
+local function atBlackwater()
+	local zone, subzone = GetRealZoneText(), GetSubZoneText()
+	for _, areaID in ipairs(BLACKWATER_AREAS) do
+		local name = C_Map.GetAreaInfo(areaID)
+		if name and name ~= "" and (name == zone or name == subzone) then return true end
+	end
+	return false
 end
 
 -- This realm's name for the save: connected realms share an auction house, so
@@ -80,8 +93,16 @@ local function realmName()
 		name = name:gsub("[%s%-]", "")
 		if name < first then first = name end
 	end
+	if blackwater then return first .. "-Blackwater" end
 	if not ns.QUALITY_CRAFTING then first = first .. "-" .. (UnitFactionGroup("player") or "") end
 	return first
+end
+
+local function priceBooks()
+	-- The old Forever cache may contain quotes from both venues.
+	local field = forever and "scanPricesByHouse" or "scanPrices"
+	CraftonomicsDB[field] = CraftonomicsDB[field] or {}
+	return CraftonomicsDB[field]
 end
 
 local function recordHistory(key, day, price)
@@ -103,8 +124,7 @@ local function load()
 	if prices then return true end
 	realm = realm or realmName()
 	if not realm then return false end
-	CraftonomicsDB.scanPrices = CraftonomicsDB.scanPrices or {}
-	save = CraftonomicsDB.scanPrices[realm]
+	save = priceBooks()[realm]
 	prices, counts, days, history = {}, {}, {}, {}
 	if save and type(save.prices) == "string" then
 		for key, price, listed, day in save.prices:gmatch("([^,;]+),(%d+),(%d+),(%d+)") do
@@ -172,7 +192,7 @@ local function pack()
 	else
 		save.history, save.historyBase = nil, nil
 	end
-	CraftonomicsDB.scanPrices[realm] = save
+	priceBooks()[realm] = save
 end
 
 local function tell()
@@ -421,6 +441,7 @@ end
 -- Gear has a price for each item level; its own ID only gets one when the
 -- listings were of every level (`allLevels`).
 local function learned(itemKey, rows, allLevels)
+	if forever and not Search.IsOpen() then return end
 	if not (itemKey and rows[1] and load()) then return end
 	local now, day, changed = time(), today(), false
 	local function set(key, price, listed)
@@ -574,6 +595,22 @@ local function readVendor()
 	end
 end
 
+local function finishVisit(problem)
+	if state then finish(problem) end
+	if unsaved and prices then pack() end
+	unsaved = false
+end
+
+local function useBlackwater(value)
+	if blackwater == value then return end
+	blackwater = value
+	realm, save, prices, counts, days = nil, nil, nil, nil, nil
+	checkedAt, lastMessage = checksByHouse[blackwater], nil
+	load()
+	redraw()
+	tell()
+end
+
 local events = CreateFrame("Frame")
 events:RegisterEvent("AUCTION_HOUSE_SHOW")
 events:RegisterEvent("AUCTION_HOUSE_CLOSED")
@@ -582,11 +619,14 @@ events:SetScript("OnEvent", function(_, event)
 	if event == "MERCHANT_SHOW" then
 		readVendor()
 	elseif event == "AUCTION_HOUSE_CLOSED" then
-		if state then finish("The scan stopped when the auction house closed. The prices it read so far are kept.") end
-		-- The prices looked up one by one go into the save.
-		if unsaved and prices then pack() end
-		unsaved = false
+		finishVisit("The scan stopped when the auction house closed. The prices it read so far are kept.")
+		useBlackwater(false)
 	else
+		local neutral = forever and atBlackwater()
+		if neutral ~= blackwater then
+			finishVisit("The scan stopped when the auction house changed. The prices it read so far are kept.")
+			useBlackwater(neutral)
+		end
 		C_Timer.After(AUTO_DELAY, function()
 			if Search.IsOpen() and not state and ns.db and autoDue() then PriceScan.Start(true) end
 		end)
